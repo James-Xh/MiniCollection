@@ -478,9 +478,13 @@ QVariantMap BatteryService::parseMpptRegisters(const QVector<quint16>& registers
 
     metrics.insert("percent", m_soc);
     metrics.insert("voltage", voltage);
+    // current/charge_current 是控制台“充电”一栏用的，保持非负；
+    // 蓄电池净电流（放电为负）另存 battery_current，便于服务端分析。
     metrics.insert("current", batteryCurrent);
-    metrics.insert("charge_current", batteryCurrent);
-    metrics.insert("charge_power", chargePower);
+    metrics.insert("charge_current", qMax(batteryCurrent, 0.0));
+    metrics.insert("charge_power", qMax(chargePower, 0.0));
+    metrics.insert("battery_current", batteryCurrent);
+    metrics.insert("battery_power", chargePower);
     metrics.insert("load_voltage", loadVoltage);
     metrics.insert("load_current", loadCurrent);
     metrics.insert("load_power", loadPower);
