@@ -31,10 +31,15 @@ public:
     // slave: 1..247；start: PDU 起始地址；count: 寄存器数量。
     bool readHoldingRegisters(int slave, int start, int count,
                               QVector<quint16>* out, QString* error);
+    // 功能码 04（读输入寄存器），部分 MPPT 的实时数据只在这个区。
+    bool readInputRegisters(int slave, int start, int count,
+                            QVector<quint16>* out, QString* error);
 
     static quint16 crc16(const QByteArray& data);
 
 private:
+    bool readRegisters(int function, int slave, int start, int count,
+                       QVector<quint16>* out, QString* error);
 #ifdef Q_OS_WIN
     QSerialPort m_port;
 #else

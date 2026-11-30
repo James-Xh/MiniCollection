@@ -18,7 +18,7 @@ const int kResponseTimeoutMs = 1200;
 const int kInterFrameDelayMs = 20;
 
 bool parseModbusResponse(const QByteArray& response, int slave, int count,
-                         QVector<quint16>* out, QString* error)
+                         int expectedFunction, QVector<quint16>* out, QString* error)
 {
     if (response.size() < 5) {
         if (error)
@@ -33,15 +33,16 @@ bool parseModbusResponse(const QByteArray& response, int slave, int count,
     }
 
     const quint8 function = quint8(response.at(1));
-    if (function == 0x83) {
+    if (function & 0x80) {
         const int exceptionCode = quint8(response.at(2));
         if (error)
             *error = QStringLiteral("Modbus 异常响应，异常码 %1").arg(exceptionCode);
         return false;
     }
-    if (function != 0x03) {
+    if (function != expectedFunction) {
         if (error)
-            *error = QStringLiteral("Modbus 功能码不匹配：0x%1")
+            *error = QStringLiteral("Modbus 功能码不匹配：期望 0x%1，收到 0x%2")
+                         .arg(expectedFunction, 2, 16, QLatin1Char('0'))
                          .arg(function, 2, 16, QLatin1Char('0'));
         return false;
     }
@@ -151,6 +152,18 @@ bool ModbusRtuClient::isOpen() const
 bool ModbusRtuClient::readHoldingRegisters(int slave, int start, int count,
                                            QVector<quint16>* out, QString* error)
 {
+    return readRegisters(0x03, slave, start, count, out, error);
+}
+
+bool ModbusRtuClient::readInputRegisters(int slave, int start, int count,
+                                         QVector<quint16>* out, QString* error)
+{
+    return readRegisters(0x04, slave, start, count, out, error);
+}
+
+bool ModbusRtuClient::readRegisters(int function, int slave, int start, int count,
+                                    QVector<quint16>* out, QString* error)
+{
     if (!m_port.isOpen()) {
         if (error)
             *error = QStringLiteral("串口未打开");
@@ -167,7 +180,7 @@ bool ModbusRtuClient::readHoldingRegisters(int slave, int start, int count,
 
     QByteArray request;
     request.append(char(slave));
-    request.append(char(0x03));
+    request.append(char(function));
     request.append(char((start >> 8) & 0xFF));
     request.append(char(start & 0xFF));
     request.append(char((count >> 8) & 0xFF));
@@ -203,7 +216,7 @@ bool ModbusRtuClient::readHoldingRegisters(int slave, int start, int count,
         return false;
     }
 
-    const int expectedSize = quint8(response.at(1)) == 0x03
+    const int expectedSize = quint8(response.at(1)) == function
                                  ? 3 + quint8(response.at(2)) + 2
                                  : 5;
     while (response.size() < expectedSize && timer.elapsed() < kResponseTimeoutMs) {
@@ -211,7 +224,7 @@ bool ModbusRtuClient::readHoldingRegisters(int slave, int start, int count,
             response += m_port.readAll();
     }
 
-    return parseModbusResponse(response, slave, count, out, error);
+    return parseModbusResponse(response, slave, count, function, out, error);
 }
 
 #else // Q_OS_WIN
@@ -368,6 +381,18 @@ int ModbusRtuClient::readSome(char* buffer, int size, int timeoutMs)
 bool ModbusRtuClient::readHoldingRegisters(int slave, int start, int count,
                                            QVector<quint16>* out, QString* error)
 {
+    return readRegisters(0x03, slave, start, count, out, error);
+}
+
+bool ModbusRtuClient::readInputRegisters(int slave, int start, int count,
+                                         QVector<quint16>* out, QString* error)
+{
+    return readRegisters(0x04, slave, start, count, out, error);
+}
+
+bool ModbusRtuClient::readRegisters(int function, int slave, int start, int count,
+                                    QVector<quint16>* out, QString* error)
+{
     if (m_fd < 0) {
         if (error)
             *error = QStringLiteral("串口未打开");
@@ -385,7 +410,7 @@ bool ModbusRtuClient::readHoldingRegisters(int slave, int start, int count,
 
     QByteArray request;
     request.append(char(slave));
-    request.append(char(0x03));
+    request.append(char(function));
     request.append(char((start >> 8) & 0xFF));
     request.append(char(start & 0xFF));
     request.append(char((count >> 8) & 0xFF));
@@ -417,7 +442,7 @@ bool ModbusRtuClient::readHoldingRegisters(int slave, int start, int count,
         return false;
     }
 
-    const int expectedSize = quint8(response.at(1)) == 0x03
+    const int expectedSize = quint8(response.at(1)) == function
                                  ? 3 + quint8(response.at(2)) + 2
                                  : 5;
     while (response.size() < expectedSize && timer.elapsed() < kResponseTimeoutMs) {
@@ -428,7 +453,7 @@ bool ModbusRtuClient::readHoldingRegisters(int slave, int start, int count,
             break;
     }
 
-    return parseModbusResponse(response, slave, count, out, error);
+    return parseModbusResponse(response, slave, count, function, out, error);
 }
 
 #endif // Q_OS_WIN

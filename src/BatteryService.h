@@ -15,8 +15,11 @@ class ModbusRtuClient;
 
 // 电池控制器采集服务。
 //
-// 协议：Modbus RTU，9600 8N1，功能码 03。
-// 动态数据从 PDU 0x0100 开始，一次读取 0x0100~0x0122 共 35 个寄存器。
+// 支持两种控制器协议，由 Config.ini 的 [Battery] protocol 选择：
+//   pwm  （默认）老控制器：Modbus RTU 9600 8N1，功能码 03，
+//        动态数据 PDU 0x0100~0x0122 共 35 个寄存器。
+//   mppt 新 MPPT：Modbus RTU 9600 8N1，功能码 04，
+//        实时数据 PDU 0x0040~0x005F 共 32 个寄存器（分两段读取）。
 // 该服务运行在独立线程中，串口读写、SQLite 缓存和 HTTP 上传都在本线程完成。
 class BatteryService : public QObject
 {
@@ -45,6 +48,7 @@ private:
     bool readNominalCapacity();
     bool readDynamicRegisters(QVector<quint16>* registers, QString* error);
     QVariantMap parseRegisters(const QVector<quint16>& registers);
+    QVariantMap parseMpptRegisters(const QVector<quint16>& registers);
     QVariantMap buildMockSnapshot();
     void enqueue(const QVariantMap& metrics);
     void initDatabase();
@@ -77,6 +81,7 @@ private:
     int m_sequence = 0;
 
     QString m_port;
+    QString m_protocol = QStringLiteral("pwm");
     int m_baud = 9600;
     char m_parity = 'N';
     int m_dataBits = 8;
