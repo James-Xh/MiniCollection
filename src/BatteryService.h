@@ -18,8 +18,8 @@ class ModbusRtuClient;
 // 支持两种控制器协议，由 Config.ini 的 [Battery] protocol 选择：
 //   pwm  （默认）老控制器：Modbus RTU 9600 8N1，功能码 03，
 //        动态数据 PDU 0x0100~0x0122 共 35 个寄存器。
-//   mppt 新 MPPT：Modbus RTU 9600 8N1，功能码 04，
-//        实时数据 PDU 0x0040~0x005F 共 32 个寄存器（分两段读取）。
+//   mppt 新 MPPT（SKYWISE Magic MPPT-DC V4.3）：Modbus RTU 9600 8N1，功能码 04，
+//        实时数据 PDU 0x3030~0x305F 共 48 个寄存器（分 3 段各 16 个读取）。
 // 该服务运行在独立线程中，串口读写、SQLite 缓存和 HTTP 上传都在本线程完成。
 class BatteryService : public QObject
 {

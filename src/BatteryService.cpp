@@ -29,11 +29,13 @@ namespace {
 // 电池控制器动态数据区：0x0100~0x0122，共 35 个寄存器（老 PWM 控制器，功能码 03）。
 const int kDynamicStart = 0x0100;
 const int kDynamicCount = 0x0023;
-// 新 MPPT 实时数据区：0x0040~0x005F，共 32 个寄存器（功能码 04）。
-// 实测布局：0x0045 SOC、0x0046/47/48 电池 V/I/P、0x004A/4B/4C 负载 V/I/P、
-//           0x004E/4F/50 组件 V/I/P、0x0052/53 温度、0x0058 机柜温度（0.1℃）。
-const int kMpptLiveStart = 0x0040;
-const int kMpptLiveCount = 0x0020;
+// 新 MPPT（SKYWISE Magic MPPT-DC V4.3）实时数据区：
+// 功能码 04，0x3030~0x305F 共 48 个寄存器，分 3 段各 16 个读取。
+// 0x3030~0x303F：运行天数、电池/充电/放电状态、环境/机内温度、各类保护计数
+// 0x3040~0x304F：SOC、电池 V/I/P、负载 V/I/P、组件 V/I
+// 0x3050~0x305F：组件功率、当日/累计充用电量、亮灯时长
+const int kMpptStatusStart = 0x3030;
+const int kMpptStatusCount = 0x0030;
 const int kMpptBlockCount = 0x0010;
 // EEPROM：蓄电池标称容量、蓄电池类型。
 const int kNominalCapacityRegister = 0xE002;
@@ -259,20 +261,16 @@ bool BatteryService::readDynamicRegisters(QVector<quint16>* registers, QString* 
         return false;
     }
     if (m_protocol == QStringLiteral("mppt")) {
-        QVector<quint16> first;
-        QVector<quint16> second;
-        if (!m_modbus->readInputRegisters(m_slave, kMpptLiveStart, kMpptBlockCount,
-                                          &first, error))
-            return false;
-        if (!m_modbus->readInputRegisters(m_slave, kMpptLiveStart + kMpptBlockCount,
-                                          kMpptBlockCount, &second, error))
-            return false;
         registers->clear();
-        registers->reserve(kMpptLiveCount);
-        for (quint16 value : first)
-            registers->append(value);
-        for (quint16 value : second)
-            registers->append(value);
+        registers->reserve(kMpptStatusCount);
+        for (int offset = 0; offset < kMpptStatusCount; offset += kMpptBlockCount) {
+            QVector<quint16> block;
+            if (!m_modbus->readInputRegisters(m_slave, kMpptStatusStart + offset,
+                                              kMpptBlockCount, &block, error))
+                return false;
+            for (quint16 value : block)
+                registers->append(value);
+        }
         return true;
     }
     return m_modbus->readHoldingRegisters(m_slave, kDynamicStart, kDynamicCount,
@@ -405,21 +403,29 @@ QVariantMap BatteryService::parseRegisters(const QVector<quint16>& registers)
 QVariantMap BatteryService::parseMpptRegisters(const QVector<quint16>& registers)
 {
     QVariantMap metrics;
-    if (registers.size() < kMpptLiveCount) {
+    if (registers.size() < kMpptStatusCount) {
         metrics.insert("quality", "error");
         metrics.insert("message", QStringLiteral("MPPT 寄存器数量不足：%1").arg(registers.size()));
         return metrics;
     }
 
+    // 按 SKYWISE Magic MPPT-DC V4.3 协议解析。
     auto reg = [&registers](int address) {
-        return registers.at(address - kMpptLiveStart);
+        return registers.at(address - kMpptStatusStart);
     };
-    auto tempC = [](quint16 value) {
-        return double(static_cast<qint16>(value)) / 10.0;
+    auto s16 = [](quint16 value) {
+        return double(static_cast<qint16>(value));
+    };
+    auto u32 = [&reg](int lowAddress, int highAddress) {
+        return (quint32(reg(highAddress)) << 16) | quint32(reg(lowAddress));
+    };
+    auto s32 = [&reg](int lowAddress, int highAddress) {
+        return double(static_cast<qint32>((quint32(reg(highAddress)) << 16)
+                                        | quint32(reg(lowAddress))));
     };
 
-    const int rawSoc = reg(0x0045);
-    const double voltage = reg(0x0046) * 0.01;
+    const int rawSoc = reg(0x3045);
+    const double voltage = reg(0x3046) / 100.0;
     if (rawSoc >= 0 && rawSoc <= 100) {
         m_soc = rawSoc;
     }
@@ -429,24 +435,51 @@ QVariantMap BatteryService::parseMpptRegisters(const QVector<quint16>& registers
             m_soc = fallback;
     }
 
-    const double chargeCurrent = reg(0x0047) * 0.01;
-    const double chargePower = reg(0x0048) * 0.01;
-    const double loadVoltage = reg(0x004A) * 0.01;
-    const double loadCurrent = reg(0x004B) * 0.01;
-    const double loadPower = reg(0x004C) * 0.01;
-    const double solarVoltage = reg(0x004E) * 0.01;
-    const double solarCurrent = reg(0x004F) * 0.01;
-    const double solarPower = reg(0x0050) * 0.01;
-    // 0x0052/0x0053 是两路温度（控制器屏幕不显示电池温度），
-    // 0x0058 是机柜温度（0.1℃），现场用手握探头验证过会随温度上升。
-    const double batteryTemp = tempC(reg(0x0052));
-    const double controllerTemp = tempC(reg(0x0058));
-    const int chargeState = reg(0x0055);
+    // 蓄电池电流：充电为正、放电为负（协议 0x3047，x100）。
+    const double batteryCurrent = s16(reg(0x3047)) / 100.0;
+    const double chargePower = s32(0x3048, 0x3049) / 100.0;
+    const double loadVoltage = reg(0x304A) / 100.0;
+    const double loadCurrent = s16(reg(0x304B)) / 100.0;
+    const double loadPower = u32(0x304C, 0x304D) / 100.0;
+    const double solarVoltage = reg(0x304E) / 100.0;
+    const double solarCurrent = s16(reg(0x304F)) / 100.0;
+    const double solarPower = u32(0x3050, 0x3051) / 100.0;
+
+    // 电量单位 KWH、倍数 100：寄存器值 42 -> 0.42kWh -> 420Wh。
+    const double dayChargeWh = reg(0x3052) * 10.0;
+    const double totalChargeWh = u32(0x3053, 0x3054) * 10.0;
+    const double dayConsumptionWh = reg(0x3055) * 10.0;
+    const double totalConsumptionWh = u32(0x3056, 0x3057) * 10.0;
+
+    // 温度单位 ℃、倍数 100；该 MPPT 没有电池温度，只有环境温度和机内温度。
+    const double ambientTemp = reg(0x3036) / 100.0;
+    const double internalTemp = reg(0x3037) / 100.0;
+
+    const quint16 batteryStatus = reg(0x3033);
+    const quint16 chargeStatus = reg(0x3034);
+    const quint16 dischargeStatus = reg(0x3035);
+
+    // 充电状态位：D3~D2 00 未充电 / 01 浮充 / 02 强充 / 03 均衡充，D0=1 正在充电。
+    // 映射到控制台原有的 0~6 编码，保持界面文字不变。
+    int chargeState = 0;
+    if (chargeStatus & 0x0001) {
+        switch ((chargeStatus >> 2) & 0x03) {
+        case 0: chargeState = 2; break;
+        case 1: chargeState = 5; break;
+        case 2: chargeState = 4; break;
+        case 3: chargeState = 3; break;
+        }
+    }
+    const bool loadOn = (dischargeStatus & 0x0001) != 0;
+    const bool hasFault =
+        (batteryStatus & 0x00FF) != 0
+        || (chargeStatus & 0x0012) != 0
+        || (dischargeStatus & 0x381E) != 0;
 
     metrics.insert("percent", m_soc);
     metrics.insert("voltage", voltage);
-    metrics.insert("current", chargeCurrent);
-    metrics.insert("charge_current", chargeCurrent);
+    metrics.insert("current", batteryCurrent);
+    metrics.insert("charge_current", batteryCurrent);
     metrics.insert("charge_power", chargePower);
     metrics.insert("load_voltage", loadVoltage);
     metrics.insert("load_current", loadCurrent);
@@ -454,38 +487,52 @@ QVariantMap BatteryService::parseMpptRegisters(const QVector<quint16>& registers
     metrics.insert("solar_voltage", solarVoltage);
     metrics.insert("solar_current", solarCurrent);
     metrics.insert("solar_power", solarPower);
-    metrics.insert("battery_temp", batteryTemp);
-    metrics.insert("controller_temp", controllerTemp);
+    // 该设备没有电池温度，battery_temp 取环境温度；机内温度单独给 controller_temp。
+    metrics.insert("battery_temp", ambientTemp);
+    metrics.insert("ambient_temp", ambientTemp);
+    metrics.insert("controller_temp", internalTemp);
+    metrics.insert("internal_temp", internalTemp);
 
     const double capacityAh = m_nominalCapacityAh > 0 ? m_nominalCapacityAh : 150.0;
     metrics.insert("remaining_ah", m_soc / 100.0 * capacityAh);
     metrics.insert("nominal_capacity_ah", capacityAh);
-    metrics.insert("load_on", true);
+    metrics.insert("load_on", loadOn);
     metrics.insert("load_brightness", 100);
     metrics.insert("charge_state", chargeState);
     metrics.insert("fault_high", 0);
     metrics.insert("fault_low", 0);
-    metrics.insert("has_fault", false);
+    metrics.insert("has_fault", hasFault);
     metrics.insert("battery_type", m_batteryType);
 
-    // 该 MPPT 的日/累计统计与故障位尚未定位，先置 0，保证上报字段完整。
+    // MPPT 状态位原样上报，便于后续在控制台细分故障。
+    metrics.insert("mppt_battery_status", int(batteryStatus));
+    metrics.insert("mppt_charge_status", int(chargeStatus));
+    metrics.insert("mppt_discharge_status", int(dischargeStatus));
+    metrics.insert("mppt_voltage_level", int(reg(0x3032)));
+    metrics.insert("mppt_day_light_minutes", int(reg(0x3058)));
+
+    metrics.insert("total_run_days", int(reg(0x3031)));
+    metrics.insert("overdischarge_count", int(reg(0x3038)));
+    metrics.insert("full_charge_count", int(reg(0x3039)));
+
+    metrics.insert("day_generation", dayChargeWh);
+    metrics.insert("day_consumption", dayConsumptionWh);
+    metrics.insert("total_generation", totalChargeWh);
+    metrics.insert("total_consumption", totalConsumptionWh);
+
+    // 协议没有安时累计，按当前电压折算一个近似值，供控制台旧字段使用。
+    const double safeVoltage = qMax(voltage, 1.0);
+    metrics.insert("day_charge_ah", dayChargeWh / safeVoltage);
+    metrics.insert("day_discharge_ah", dayConsumptionWh / safeVoltage);
+    metrics.insert("total_charge_ah", totalChargeWh / safeVoltage);
+    metrics.insert("total_discharge_ah", totalConsumptionWh / safeVoltage);
+
     metrics.insert("day_min_voltage", 0.0);
     metrics.insert("day_max_voltage", 0.0);
     metrics.insert("day_max_charge_current", 0.0);
     metrics.insert("day_max_discharge_current", 0.0);
     metrics.insert("day_max_charge_power", 0);
     metrics.insert("day_max_discharge_power", 0);
-    metrics.insert("day_charge_ah", 0);
-    metrics.insert("day_discharge_ah", 0);
-    metrics.insert("day_generation", 0);
-    metrics.insert("day_consumption", 0);
-    metrics.insert("total_run_days", 0);
-    metrics.insert("overdischarge_count", 0);
-    metrics.insert("full_charge_count", 0);
-    metrics.insert("total_charge_ah", 0);
-    metrics.insert("total_discharge_ah", 0);
-    metrics.insert("total_generation", 0);
-    metrics.insert("total_consumption", 0);
 
     return metrics;
 }
