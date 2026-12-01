@@ -54,6 +54,7 @@ private:
     void initDatabase();
     void cleanupDatabase();
     void emitError(const QString& message);
+    void reportFailure(const QString& message);
     void log(const QString& message);
     void logThrottled(const QString& message);
     QString serverUrl() const;
@@ -76,6 +77,8 @@ private:
     bool m_uploadBusy = false;
     bool m_dbReady = false;
     bool m_capacityRead = false;
+    int m_consecutiveFailures = 0;
+    qint64 m_lastErrorEmitMs = 0;
     qint64 m_lastErrorLogMs = 0;
     qint64 m_lastCapacityAttemptMs = 0;
     int m_sequence = 0;

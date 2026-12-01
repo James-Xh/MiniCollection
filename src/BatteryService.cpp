@@ -264,10 +264,24 @@ bool BatteryService::readDynamicRegisters(QVector<quint16>* registers, QString* 
         registers->clear();
         registers->reserve(kMpptStatusCount);
         for (int offset = 0; offset < kMpptStatusCount; offset += kMpptBlockCount) {
+            const int address = kMpptStatusStart + offset;
             QVector<quint16> block;
-            if (!m_modbus->readInputRegisters(m_slave, kMpptStatusStart + offset,
-                                              kMpptBlockCount, &block, error))
+            bool ok = m_modbus->readInputRegisters(m_slave, address, kMpptBlockCount,
+                                                   &block, error);
+            if (!ok) {
+                // 有些 MPPT 在空闲 10 秒后会丢掉唤醒后的第一帧，重试一次。
+                QThread::msleep(100);
+                block.clear();
+                ok = m_modbus->readInputRegisters(m_slave, address, kMpptBlockCount,
+                                                  &block, error);
+            }
+            if (!ok) {
+                if (error)
+                    *error = QStringLiteral("MPPT 读取 0x%1 失败：%2")
+                                 .arg(address, 4, 16, QLatin1Char('0'))
+                                 .arg(*error);
                 return false;
+            }
             for (quint16 value : block)
                 registers->append(value);
         }
@@ -471,9 +485,11 @@ QVariantMap BatteryService::parseMpptRegisters(const QVector<quint16>& registers
         }
     }
     const bool loadOn = (dischargeStatus & 0x0001) != 0;
-    const bool hasFault =
-        (batteryStatus & 0x00FF) != 0
-        || (chargeStatus & 0x0012) != 0
+    // 蓄电池欠压/过放属于“电池告警”，控制台已有电压/SOC 告警；
+    // 这里只把充电/放电侧的硬件保护当成“控制器故障”，避免误弹窗。
+    const bool batteryWarning = (batteryStatus & 0x00FF) != 0;
+    const bool controllerFault =
+        (chargeStatus & 0x0012) != 0
         || (dischargeStatus & 0x381E) != 0;
 
     metrics.insert("percent", m_soc);
@@ -505,7 +521,8 @@ QVariantMap BatteryService::parseMpptRegisters(const QVector<quint16>& registers
     metrics.insert("charge_state", chargeState);
     metrics.insert("fault_high", 0);
     metrics.insert("fault_low", 0);
-    metrics.insert("has_fault", hasFault);
+    metrics.insert("has_fault", controllerFault);
+    metrics.insert("battery_warning", batteryWarning);
     metrics.insert("battery_type", m_batteryType);
 
     // MPPT 状态位原样上报，便于后续在控制台细分故障。
@@ -552,7 +569,7 @@ void BatteryService::poll()
     }
     else {
         if (!ensureSerialOpen()) {
-            emitError(QStringLiteral("电池串口未打开：%1").arg(m_port));
+            reportFailure(QStringLiteral("电池串口未打开：%1").arg(m_port));
             return;
         }
 
@@ -566,14 +583,15 @@ void BatteryService::poll()
         QVector<quint16> registers;
         QString error;
         if (!readDynamicRegisters(&registers, &error)) {
-            emitError(error);
+            reportFailure(error);
             return;
         }
         metrics = parseRegisters(registers);
         if (metrics.value("quality").toString() == "error") {
-            emitError(metrics.value("message").toString());
+            reportFailure(metrics.value("message").toString());
             return;
         }
+        m_consecutiveFailures = 0;
     }
 
     enqueue(metrics);
@@ -583,6 +601,20 @@ void BatteryService::poll()
     snapshot.insert("quality", "ok");
     snapshot.insert("message", QString());
     emit batterySnapshot(snapshot);
+}
+
+void BatteryService::reportFailure(const QString& message)
+{
+    ++m_consecutiveFailures;
+    // 单次总线干扰不改变上报状态，避免控制台频繁弹窗；
+    // 连续 3 次（约 30 秒）才认为是真异常，之后最多每分钟上报一次。
+    if (m_consecutiveFailures < 3)
+        return;
+    const qint64 now = m_clock.elapsed();
+    if (m_consecutiveFailures == 3 || now - m_lastErrorEmitMs >= 60000) {
+        m_lastErrorEmitMs = now;
+        emitError(message);
+    }
 }
 
 void BatteryService::emitError(const QString& message)
