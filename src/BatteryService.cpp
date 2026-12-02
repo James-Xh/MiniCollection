@@ -440,17 +440,13 @@ QVariantMap BatteryService::parseMpptRegisters(const QVector<quint16>& registers
 
     const int rawSoc = reg(0x3045);
     const double voltage = reg(0x3046) / 100.0;
-    if (rawSoc >= 0 && rawSoc <= 100) {
-        m_soc = rawSoc;
-    }
-    else {
-        const double fallback = socFromVoltage(voltage);
-        if (fallback >= 0)
-            m_soc = fallback;
-    }
-
     // 蓄电池电流：充电为正、放电为负（协议 0x3047，x100）。
     const double batteryCurrent = s16(reg(0x3047)) / 100.0;
+    const double capacityAh = m_nominalCapacityAh > 0 ? m_nominalCapacityAh : 150.0;
+    // 不用 MPPT 的瞬时 SOC 直接显示，改为平滑 SOC：
+    // 电流积分 + 净电流接近 0 时的电压慢校准。
+    m_soc = smoothSoc(rawSoc, voltage, batteryCurrent, capacityAh);
+
     const double chargePower = s32(0x3048, 0x3049) / 100.0;
     const double loadVoltage = reg(0x304A) / 100.0;
     const double loadCurrent = s16(reg(0x304B)) / 100.0;
@@ -493,6 +489,8 @@ QVariantMap BatteryService::parseMpptRegisters(const QVector<quint16>& registers
         || (dischargeStatus & 0x381E) != 0;
 
     metrics.insert("percent", m_soc);
+    metrics.insert("soc_mppt", rawSoc);
+    metrics.insert("soc_coulomb", m_coulombSoc);
     metrics.insert("voltage", voltage);
     // current/charge_current 是控制台“充电”一栏用的，保持非负；
     // 蓄电池净电流（放电为负）另存 battery_current，便于服务端分析。
@@ -513,7 +511,6 @@ QVariantMap BatteryService::parseMpptRegisters(const QVector<quint16>& registers
     metrics.insert("controller_temp", internalTemp);
     metrics.insert("internal_temp", internalTemp);
 
-    const double capacityAh = m_nominalCapacityAh > 0 ? m_nominalCapacityAh : 150.0;
     metrics.insert("remaining_ah", m_soc / 100.0 * capacityAh);
     metrics.insert("nominal_capacity_ah", capacityAh);
     metrics.insert("load_on", loadOn);
@@ -822,6 +819,48 @@ double BatteryService::socFromVoltage(double voltage) const
         }
     }
     return m_ocvCurve.last().second;
+}
+
+double BatteryService::smoothSoc(int rawSoc, double voltage, double current, double capacityAh)
+{
+    const qint64 now = m_clock.elapsed();
+    if (!m_socInitialized) {
+        if (rawSoc >= 0 && rawSoc <= 100) {
+            m_coulombSoc = rawSoc;
+        }
+        else {
+            const double fromVoltage = socFromVoltage(voltage);
+            m_coulombSoc = (fromVoltage >= 0.0) ? fromVoltage : 50.0;
+        }
+        m_socInitialized = true;
+        m_lastSocUpdateMs = now;
+        return m_coulombSoc;
+    }
+
+    double dt = (now - m_lastSocUpdateMs) / 1000.0;
+    m_lastSocUpdateMs = now;
+    // 重启、休眠或长时间断线后，不按错误的时间间隔积分。
+    if (dt <= 0.0 || dt > 120.0)
+        dt = 10.0;
+
+    // 安时积分：current 充电为正、放电为负。
+    const double safeCapacity = qMax(capacityAh, 1.0);
+    m_coulombSoc += current * dt / 3600.0 / safeCapacity * 100.0;
+
+    // 满充校准：MPPT 报 100% 且已进入吸收/浮充。
+    if (rawSoc >= 99 && voltage >= 13.2) {
+        m_coulombSoc = 100.0;
+    }
+    else if (qAbs(current) < 0.20) {
+        // 光伏≈负载、净电流接近 0 时端电压接近开路电压，
+        // 用 OCV 曲线做很轻的校准：每次只修正 2%，曲线不会跳。
+        const double fromVoltage = socFromVoltage(voltage);
+        if (fromVoltage >= 0.0)
+            m_coulombSoc += (fromVoltage - m_coulombSoc) * 0.02;
+    }
+
+    m_coulombSoc = qBound(0.0, m_coulombSoc, 100.0);
+    return m_coulombSoc;
 }
 
 void BatteryService::log(const QString& message)

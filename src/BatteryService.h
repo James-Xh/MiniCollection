@@ -63,6 +63,7 @@ private:
     static int decodeTemperature(quint8 value);
     static quint32 combine32(quint16 high, quint16 low);
     double socFromVoltage(double voltage) const;
+    double smoothSoc(int rawSoc, double voltage, double current, double capacityAh);
 
     ModbusRtuClient* m_modbus = nullptr;
     QTimer* m_pollTimer = nullptr;
@@ -97,6 +98,10 @@ private:
     int m_batteryType = 2;
     double m_soc = 80.0;
     double m_mockSoc = 80.0;
+    // MPPT 模式下的平滑 SOC：电流积分 + 静置电压慢校准。
+    double m_coulombSoc = 0.0;
+    bool m_socInitialized = false;
+    qint64 m_lastSocUpdateMs = 0;
     QVector<QPair<double, double>> m_ocvCurve;
 };
 
