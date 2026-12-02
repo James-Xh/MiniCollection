@@ -55,6 +55,7 @@ private:
     void cleanupDatabase();
     void emitError(const QString& message);
     void reportFailure(const QString& message);
+    void writeBatterySnapshot(const QVariantMap& metrics);
     void log(const QString& message);
     void logThrottled(const QString& message);
     QString serverUrl() const;

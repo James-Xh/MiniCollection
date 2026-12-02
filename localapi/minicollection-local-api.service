@@ -1,0 +1,16 @@
+[Unit]
+Description=MiniCollection local data API (EG628)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/MiniCollection
+ExecStart=/usr/bin/python3 /opt/MiniCollection/local_api.py --base /opt/MiniCollection
+Restart=on-failure
+RestartSec=3
+User=root
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

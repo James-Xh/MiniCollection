@@ -63,10 +63,13 @@ void MseedUploader::start(const QString& pickerPath)
 void MseedUploader::applySettings(bool enabled, const QString& serverUrl)
 {
 	m_enabled = enabled;
+	m_cloudEnabled = enabled;
 	m_serverUrl = serverUrl.trimmed();
 	while (m_serverUrl.endsWith('/'))
 		m_serverUrl.chop(1);
 	AppConfig::Instance()->setConfig("Upload", "enabled", m_enabled ? 1 : 0);
+	// 云端总开关与 UI 的“上传”复选框保持一致：关掉时 mseed/电池/心跳都不出站。
+	AppConfig::Instance()->setConfig("Cloud", "enabled", m_enabled ? 1 : 0);
 	AppConfig::Instance()->setConfig("Upload", "serverUrl", m_serverUrl);
 	AppConfig::Instance()->syncConfig();
 	if (m_enabled && !m_serverUrl.isEmpty()) {
@@ -81,6 +84,7 @@ void MseedUploader::applySettings(bool enabled, const QString& serverUrl)
 void MseedUploader::applyFromConfig()
 {
 	m_enabled = AppConfig::Instance()->getConfig("Upload", "enabled").toInt() != 0;
+	m_cloudEnabled = AppConfig::Instance()->getConfig("Cloud", "enabled").toInt() != 0;
 	m_serverUrl = AppConfig::Instance()->getConfig("Upload", "serverUrl").toString().trimmed();
 	m_uploadToken = AppConfig::Instance()->getConfig("Upload", "token").toString().trimmed().toUtf8();
 	while (m_serverUrl.endsWith('/'))
@@ -95,8 +99,9 @@ void MseedUploader::applyFromConfig()
 	m_scanTimer->start(pollSec * 1000);
 	// 启动时把实际上传目标打进日志：排查“上传到底连的哪个地址”只能靠这一行。
 	LOGMgr->addLog("MseedUploader",
-		QStringLiteral("上传配置：%1，serverUrl=%2，pollSec=%3，设备=%4")
+		QStringLiteral("上传配置：%1，云端开关=%2，serverUrl=%3，pollSec=%4，设备=%5")
 			.arg(m_enabled ? QStringLiteral("已启用") : QStringLiteral("已停用"))
+			.arg(m_cloudEnabled ? QStringLiteral("开") : QStringLiteral("关"))
 			.arg(m_serverUrl.isEmpty() ? QStringLiteral("<空>") : m_serverUrl)
 			.arg(pollSec)
 			.arg(m_deviceId.isEmpty() ? QStringLiteral("<未初始化>") : m_deviceId));
@@ -166,7 +171,7 @@ QString MseedUploader::uploadUrl(const QString& filePath) const
 
 void MseedUploader::onScan()
 {
-	if (!m_enabled || m_busy || m_serverUrl.isEmpty())
+	if (!m_cloudEnabled || !m_enabled || m_busy || m_serverUrl.isEmpty())
 		return;
 	beginNextFile();
 }

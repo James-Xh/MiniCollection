@@ -18,6 +18,7 @@
 #include <QSettings>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QSaveFile>
 #include <QStringList>
 #include <QThread>
 #include <QTimer>
@@ -43,6 +44,13 @@ const int kBatteryTypeRegister = 0xE004;
 const int kHttpTimeoutMs = 15000;
 const qint64 kErrorLogIntervalMs = 60000;
 const qint64 kUploadedRetentionMs = 7LL * 24 * 3600 * 1000;
+
+// 云端总开关：[Cloud] enabled=0 时 mseed/电池/心跳都不出站，本地文件照常写。
+bool cloudUploadEnabled()
+{
+    QSettings settings(AppConfig::Instance()->configFilePath(), QSettings::IniFormat);
+    return settings.value("Cloud/enabled", 0).toInt() != 0;
+}
 }
 
 BatteryService::BatteryService(QObject* parent)
@@ -591,6 +599,7 @@ void BatteryService::poll()
         m_consecutiveFailures = 0;
     }
 
+    writeBatterySnapshot(metrics);
     enqueue(metrics);
 
     QVariantMap snapshot = metrics;
@@ -612,6 +621,27 @@ void BatteryService::reportFailure(const QString& message)
         m_lastErrorEmitMs = now;
         emitError(message);
     }
+}
+
+void BatteryService::writeBatterySnapshot(const QVariantMap& metrics)
+{
+    if (m_mock)
+        return;
+    const QString dir = QDir(AppConfig::Instance()->AppConfigPath())
+                            .filePath(QStringLiteral("data/status"));
+    QDir().mkpath(dir);
+
+    QJsonObject object = QJsonObject::fromVariantMap(metrics);
+    object.insert("ts", QDateTime::currentMSecsSinceEpoch());
+    object.insert("quality", "ok");
+    object.insert("device_id", DeviceIdentity::id());
+
+    QSaveFile file(QDir(dir).filePath(QStringLiteral("battery.json")));
+    if (!file.open(QIODevice::WriteOnly))
+        return;
+    file.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
+    if (!file.commit())
+        logThrottled(QStringLiteral("写入 battery.json 失败：%1").arg(file.errorString()));
 }
 
 void BatteryService::emitError(const QString& message)
@@ -698,6 +728,9 @@ void BatteryService::enqueue(const QVariantMap& metrics)
 void BatteryService::uploadPending()
 {
     if (!m_started || m_uploadBusy || !m_dbReady || !m_db.isOpen())
+        return;
+
+    if (!cloudUploadEnabled())
         return;
 
     const QString url = serverUrl();

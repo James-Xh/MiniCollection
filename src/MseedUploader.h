@@ -29,6 +29,7 @@ public:
 	void start(const QString& pickerPath);   // 幂等：只启动一次
 	void applySettings(bool enabled, const QString& serverUrl); // UI/配置入口，立即生效并落盘
 	bool enabled() const { return m_enabled; }
+	bool cloudEnabled() const { return m_cloudEnabled; }
 	QString serverUrl() const { return m_serverUrl; }
 	QByteArray uploadToken() const { return m_uploadToken; }
 
@@ -60,6 +61,7 @@ private:
 	QString m_deviceId;
 	QByteArray m_uploadToken;
 	bool m_enabled = false;
+	bool m_cloudEnabled = false;
 	bool m_started = false;
 	bool m_busy = false;
 

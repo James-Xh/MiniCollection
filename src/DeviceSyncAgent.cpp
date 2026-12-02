@@ -1,5 +1,6 @@
 #include "DeviceSyncAgent.h"
 
+#include "AppConfig.h"
 #include "CallManage.h"
 #include "Commdef.h"
 #include "DeviceIdentity.h"
@@ -9,6 +10,9 @@
 #include "TcpDataManager.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -16,6 +20,8 @@
 #include <QNetworkInterface>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QSaveFile>
+#include <QSettings>
 #include <QTimer>
 #include <QUrl>
 
@@ -26,6 +32,22 @@ const int kSyncIntervalMs = 10000;
 const int kRequestTimeoutMs = 15000;
 // 参数交给算法线程后等待应用回执的最长时间，超时就放弃本次版本重新拉取。
 const int kApplyTimeoutMs = 60000;
+
+bool cloudUploadEnabled()
+{
+    QSettings settings(AppConfig::Instance()->configFilePath(), QSettings::IniFormat);
+    return settings.value("Cloud/enabled", 0).toInt() != 0;
+}
+
+void writeJsonAtomic(const QString& path, const QJsonObject& object)
+{
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly))
+        return;
+    file.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
+    file.commit();
+}
 }
 
 DeviceSyncAgent::DeviceSyncAgent(MDataPickder* pickder, QObject* parent)
@@ -60,7 +82,10 @@ void DeviceSyncAgent::start()
 {
     m_configTimer->start(kSyncIntervalMs);
     m_heartbeatTimer->start(kSyncIntervalMs);
-    if (serverUrl().isEmpty()) {
+    if (!cloudUploadEnabled()) {
+        log(QStringLiteral("云端同步已关闭（[Cloud] enabled=0），仅写本地状态文件"));
+    }
+    else if (serverUrl().isEmpty()) {
         log(QStringLiteral("同步未启用：Config.ini [Upload] serverUrl 为空，"
                            "参数拉取与状态心跳都不会发出"));
     }
@@ -95,7 +120,9 @@ static void addProjectToken(QNetworkRequest& request)
 
 void DeviceSyncAgent::fetchConfiguration()
 {
-    if (m_configRequestActive || m_pendingVersion > 0 || serverUrl().isEmpty()) return;
+    if (!cloudUploadEnabled() || m_configRequestActive || m_pendingVersion > 0
+        || serverUrl().isEmpty())
+        return;
     m_configRequestActive = true;
     // 不使用 after_version 过滤，始终拉取服务端最新配置。版本只用于内存中
     // 判断“是否已经应用过”，不写入 Config.ini；服务端每次下发都会生成新版本，
@@ -187,7 +214,6 @@ void DeviceSyncAgent::postApplyResult(int version, bool success, const QString& 
 
 void DeviceSyncAgent::sendHeartbeat()
 {
-    if (m_heartbeatRequestActive || serverUrl().isEmpty()) return;
     QJsonArray stations;
     for (auto it = m_stations.constBegin(); it != m_stations.constEnd(); ++it) {
         int onlineChannels = 0;
@@ -207,6 +233,18 @@ void DeviceSyncAgent::sendHeartbeat()
         sensors.insert("battery", QJsonObject::fromVariantMap(m_batterySnapshot));
         body.insert("sensors", sensors);
     }
+
+    // 本地状态文件：云端关闭时也要更新，供 Windows 使用端读取通道/站台状态。
+    QJsonObject localStatus = body;
+    localStatus.insert("ts", QDateTime::currentMSecsSinceEpoch());
+    localStatus.insert("cloud_enabled", cloudUploadEnabled());
+    writeJsonAtomic(QDir(AppConfig::Instance()->AppConfigPath())
+                        .filePath(QStringLiteral("data/status/stations.json")),
+                    localStatus);
+
+    if (!cloudUploadEnabled() || m_heartbeatRequestActive || serverUrl().isEmpty())
+        return;
+
     QNetworkRequest request(QUrl(endpoint("/heartbeat")));
     request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     addProjectToken(request);
